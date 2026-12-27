@@ -160,5 +160,53 @@ def get_http_port() -> int:
         return 8000
 
 
+_LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def normalize_bind_host(host: str) -> str:
+    """Return a lowercase bind host with IPv6 brackets stripped."""
+    value = (host or "").strip().lower()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    return value
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    """True only for 127.0.0.1, ::1, or localhost."""
+    return normalize_bind_host(host) in _LOOPBACK_BIND_HOSTS
+
+
+def get_http_api_token() -> str | None:
+    """Bearer token for streamable-http. Empty or unset means auth is off.
+
+    The token value is never logged by callers.
+    """
+    val = os.environ.get("CHAINSAWMCP_API_TOKEN")
+    if val is None:
+        return None
+    token = val.strip()
+    return token or None
+
+
+def get_http_cors_origins() -> list[str]:
+    """Explicit CORS origin allowlist from CHAINSAWMCP_CORS_ORIGINS.
+
+    Comma-separated. Empty or unset denies cross-origin browser access.
+    """
+    raw = os.environ.get("CHAINSAWMCP_CORS_ORIGINS", "")
+    origins: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        origin = part.strip()
+        if not origin:
+            continue
+        key = origin.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        origins.append(origin)
+    return origins
+
+
 def is_windows() -> bool:
     return platform.system() == "Windows"
