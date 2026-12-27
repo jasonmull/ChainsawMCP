@@ -279,9 +279,15 @@ def test_options_preflight_allowed_only_for_configured_origin(monkeypatch):
     ) as client:
         ok = client.options("/mcp", headers=allowed)
         bad = client.options("/mcp", headers=denied)
+        bare = client.options(
+            "/mcp",
+            headers={"Host": "127.0.0.1:8000", "Origin": "http://localhost:3000"},
+        )
     assert ok.status_code in (200, 204)
     assert ok.headers.get("access-control-allow-origin") == "http://localhost:3000"
     assert bad.status_code == 403
+    assert bare.status_code == 401
+    assert bare.headers.get("www-authenticate") == "Bearer"
 
 
 def test_dns_rebinding_host_header_rejected_on_loopback(monkeypatch):
@@ -421,6 +427,11 @@ async def test_stdio_tools_still_use_default_session(tmp_path, monkeypatch):
     assert "R" in text
 
 
+def test_http_app_caps_sdk_sessions_to_state_limit(monkeypatch):
+    with _client(monkeypatch):
+        assert server.mcp.session_manager.max_sessions == server._MAX_HTTP_SESSIONS
+
+
 def test_http_sessions_isolate_loaded_hunt_results(tmp_path, monkeypatch):
     monkeypatch.setenv("CHAINSAWMCP_CASE_DIR", str(tmp_path))
     _write_completed_job(tmp_path, "aaaaaaaa", "RuleAlpha")
@@ -465,4 +476,23 @@ def test_http_delete_cleans_only_that_session(tmp_path, monkeypatch):
 
         detections_b = _call_tool(client, session_b, "get_detections", {})
         assert "RuleBeta" in detections_b["text"]
-        assert server.get_session_state(session_a["mcp-session-id"]).hunt_status == "idle"
+        assert session_a["mcp-session-id"] not in server._sessions
+
+
+def test_rejected_delete_does_not_drop_another_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHAINSAWMCP_CASE_DIR", str(tmp_path))
+    _write_completed_job(tmp_path, "bbbbbbbb", "RuleBeta")
+
+    with _client(monkeypatch, CHAINSAWMCP_CASE_DIR=str(tmp_path)) as client:
+        session_b = _open_mcp_session(client)
+        _call_tool(client, session_b, "load_hunt_results", {"job_id": "bbbbbbbb"})
+
+        rejected = client.delete(
+            "/mcp",
+            headers={**MCP_HEADERS, "mcp-session-id": "not-a-real-session"},
+        )
+        assert rejected.status_code == 404
+
+        detections_b = _call_tool(client, session_b, "get_detections", {})
+        assert "RuleBeta" in detections_b["text"]
+        assert server.get_session_state(session_b["mcp-session-id"]).hunt_status == "done"

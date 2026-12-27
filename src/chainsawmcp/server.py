@@ -106,20 +106,6 @@ def _touch_session_locked(session_id: str) -> None:
     _session_lru.append(session_id)
 
 
-def _evict_http_sessions_locked() -> list["_SessionState"]:
-    evicted: list[_SessionState] = []
-    while True:
-        http_ids = [sid for sid in _session_lru if sid != _STDIO_SESSION_ID]
-        if len(http_ids) < _MAX_HTTP_SESSIONS:
-            break
-        victim = http_ids[0]
-        _session_lru.remove(victim)
-        state_obj = _sessions.pop(victim, None)
-        if state_obj is not None:
-            evicted.append(state_obj)
-    return evicted
-
-
 def get_session_state(session_id: str | None = None) -> _SessionState:
     """Return the state bucket for ``session_id`` (current session by default)."""
     sid = session_id or current_session_id()
@@ -128,13 +114,10 @@ def get_session_state(session_id: str | None = None) -> _SessionState:
         if existing is not None:
             _touch_session_locked(sid)
             return existing
-        evicted = _evict_http_sessions_locked() if sid != _STDIO_SESSION_ID else []
         created = _SessionState()
         _sessions[sid] = created
         _touch_session_locked(sid)
-    for stale in evicted:
-        stale.cleanup()
-    return created
+        return created
 
 
 def drop_session(session_id: str) -> None:
@@ -147,6 +130,32 @@ def drop_session(session_id: str) -> None:
             _session_lru.remove(session_id)
     if state_obj is not None:
         state_obj.cleanup()
+
+
+def live_http_session_ids() -> set[str] | None:
+    """Return SDK session ids currently held by the streamable-http manager."""
+    try:
+        manager = mcp.session_manager
+    except Exception:
+        return None
+    instances = getattr(manager, "_server_instances", None)
+    if not isinstance(instances, dict):
+        return None
+    return {str(sid) for sid in instances}
+
+
+def reap_ended_http_sessions() -> None:
+    """Drop analysis state for HTTP sessions the SDK has already discarded."""
+    live = live_http_session_ids()
+    if live is None:
+        return
+    with _sessions_lock:
+        stale = [
+            sid for sid in _sessions
+            if sid != _STDIO_SESSION_ID and sid not in live
+        ]
+    for sid in stale:
+        drop_session(sid)
 
 
 def reset_all_sessions() -> None:
@@ -1191,10 +1200,10 @@ class HostOriginMiddleware:
 class BearerAuthMiddleware:
     """Require Authorization: Bearer when CHAINSAWMCP_API_TOKEN is configured."""
 
-    def __init__(self, app: Any, token: str | None, cors_origins: list[str]) -> None:
+    def __init__(self, app: Any, token: str | None, cors_origins: list[str] | None = None) -> None:
         self.app = app
         self.token = token
-        self.cors_origins = list(cors_origins)
+        self.cors_origins = list(cors_origins or [])
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http" or not self.token:
@@ -1205,16 +1214,6 @@ class BearerAuthMiddleware:
         from starlette.responses import Response
 
         headers = Headers(scope=scope)
-        method = scope.get("method", "")
-        origin = headers.get("origin")
-        if (
-            method == "OPTIONS"
-            and origin
-            and _origin_allowed(origin, self.cors_origins)
-        ):
-            await self.app(scope, receive, send)
-            return
-
         if not bearer_token_matches(headers.get("authorization"), self.token):
             response = Response(
                 "Unauthorized",
@@ -1228,13 +1227,13 @@ class BearerAuthMiddleware:
 
 
 class SessionCleanupMiddleware:
-    """Drop per-session analysis state when the client DELETE-ends the MCP session."""
+    """Drop per-session analysis state when the SDK ends an MCP session."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http" or scope.get("method") != "DELETE":
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
@@ -1242,11 +1241,25 @@ class SessionCleanupMiddleware:
 
         headers = Headers(scope=scope)
         session_id = headers.get("mcp-session-id")
+        status_holder = {"code": None}
+
+        async def send_wrapper(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                status_holder["code"] = message.get("status")
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_wrapper)
         finally:
-            if session_id:
+            status = status_holder["code"]
+            if (
+                scope.get("method") == "DELETE"
+                and session_id
+                and isinstance(status, int)
+                and 200 <= status < 300
+            ):
                 drop_session(session_id)
+            reap_ended_http_sessions()
 
 
 def build_http_app(host: str | None = None) -> Any:
@@ -1287,6 +1300,7 @@ def build_http_app(host: str | None = None) -> Any:
         host=bind_host,
         json_response=False,
         transport_security=transport_security,
+        max_sessions=_MAX_HTTP_SESSIONS,
     )
     app = SessionCleanupMiddleware(app)
     app = BearerAuthMiddleware(app, token, cors_origins)
