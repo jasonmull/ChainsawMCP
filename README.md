@@ -135,6 +135,10 @@ All settings are environment variables, set in your MCP client config or shell e
 | `CHAINSAWMCP_JOBS_DIR` | `<case_dir>/analysis` | Override job state and results location (advanced) |
 | `CHAINSAW_OUTPUT_DIR` | `<case_dir>/reports` | Override hunt report output location (advanced) |
 | `CHAINSAWMCP_WEBHOOK_URL` | _(none)_ | Optional: webhook URL to POST on hunt completion |
+| `CHAINSAWMCP_HOST` | `127.0.0.1` | Bind address for `--transport streamable-http`. Non-loopback binds require `CHAINSAWMCP_API_TOKEN`. |
+| `CHAINSAWMCP_PORT` | `8000` | Bind port for `--transport streamable-http` |
+| `CHAINSAWMCP_API_TOKEN` | _(none)_ | Bearer token for streamable-http. Required when binding off loopback. When set, every HTTP request must send `Authorization: Bearer <token>`. |
+| `CHAINSAWMCP_CORS_ORIGINS` | _(empty)_ | Comma-separated browser origins allowed to call streamable-http. Empty denies cross-origin browser access. |
 
 > **Auto-discovery:** If `CHAINSAW_BIN`, `CHAINSAW_RULES`, `CHAINSAW_SIGMA`, and `CHAINSAW_MAPPING` are not set, `start_hunt` checks `~/.chainsawmcp/config.json` (written by `setup_environment`) and falls back gracefully — you only need to set these explicitly if you have a non-standard install.
 
@@ -215,6 +219,8 @@ chainsawmcp --transport streamable-http
 ```
 
 Then add `http://localhost:8000/mcp` as an MCP server in OpenWebUI under **Admin → External Tools → Add Server**.
+
+The HTTP transport binds to loopback by default. Binding to a non-loopback address (`CHAINSAWMCP_HOST=0.0.0.0`) requires `CHAINSAWMCP_API_TOKEN`; clients must send `Authorization: Bearer <token>`. Browser clients also need their origin listed in `CHAINSAWMCP_CORS_ORIGINS` (comma-separated). Cross-origin browser access is denied when that allowlist is empty.
 
 > **Note:** OpenWebUI MCP integration and local LLM tool-calling support are actively evolving. Results may vary depending on model and OpenWebUI version.
 

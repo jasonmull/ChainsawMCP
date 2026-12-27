@@ -1,15 +1,31 @@
 """MCP server entry point — exposes Chainsaw tools over the Model Context Protocol."""
 
 import asyncio
+import contextvars
+import hashlib
+import hmac
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
 from .audit import audited
 from .chainsaw import ChainsawError, HuntResult, run_hunt_async, spawn_detached_config, spawn_detached_from_evidence, spawn_hunt_detached
-from .config import get_case_dir, get_http_host, get_http_port, get_jobs_dir, get_output_dir, is_windows
+from .config import (
+    get_case_dir,
+    get_http_api_token,
+    get_http_cors_origins,
+    get_http_host,
+    get_http_port,
+    get_jobs_dir,
+    get_output_dir,
+    is_loopback_bind_host,
+    is_windows,
+    normalize_bind_host,
+)
 from .evidence import EvidenceError, PreparedEvidence
 from .evidence import prepare_evidence as _stage_evidence
 from .jobs import (
@@ -32,24 +48,164 @@ from .setup import DEFAULT_CHAINSAW_DIR, DEFAULT_SIGMA_DIR, check_environment, s
 
 mcp = MCPServer("ChainsawMCP")
 
+# stdio is a single local client; HTTP clients are keyed by MCP session id.
+_STDIO_SESSION_ID = "stdio"
+_MAX_HTTP_SESSIONS = 256
+_session_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "chainsawmcp_session_id", default=_STDIO_SESSION_ID
+)
+_sessions: dict[str, "_SessionState"] = {}
+_session_lru: list[str] = []
+_sessions_lock = threading.Lock()
+
 
 class _SessionState:
-    """Module-level session state for a single analysis session."""
-    evidence: PreparedEvidence | None = None
-    hits: list[dict] = []
-    job_id: str = ""
-    output_file: str = ""
-    report_file: str = ""
-    evidence_path: str = ""
-    incident_report_file: str = ""
-    hunt_status: str = "idle"   # idle | running | done | error
-    hunt_started_at: float | None = None
-    hunt_finished_at: float | None = None
-    hunt_error: str = ""
-    _hunt_task: asyncio.Task | None = None
+    """Per-session analysis state. One instance per stdio process or HTTP MCP session."""
+
+    def __init__(self) -> None:
+        self.evidence: PreparedEvidence | None = None
+        self.hits: list[dict] = []
+        self.job_id: str = ""
+        self.output_file: str = ""
+        self.report_file: str = ""
+        self.evidence_path: str = ""
+        self.incident_report_file: str = ""
+        self.hunt_status: str = "idle"   # idle | running | done | error
+        self.hunt_started_at: float | None = None
+        self.hunt_finished_at: float | None = None
+        self.hunt_error: str = ""
+        self._hunt_task: asyncio.Task | None = None
+
+    def cleanup(self) -> None:
+        """Release staged evidence owned by this session."""
+        if self.evidence is not None:
+            try:
+                self.evidence.cleanup()
+            except Exception:
+                pass
+            self.evidence = None
 
 
-state = _SessionState()
+def current_session_id() -> str:
+    """Return the MCP session id bound to this task, or the stdio default."""
+    return _session_id_var.get() or _STDIO_SESSION_ID
+
+
+def bind_session_id(session_id: str) -> contextvars.Token[str]:
+    """Bind subsequent state access on this task to ``session_id``."""
+    return _session_id_var.set(session_id or _STDIO_SESSION_ID)
+
+
+def reset_session_id(token: contextvars.Token[str]) -> None:
+    _session_id_var.reset(token)
+
+
+def _touch_session_locked(session_id: str) -> None:
+    if session_id in _session_lru:
+        _session_lru.remove(session_id)
+    _session_lru.append(session_id)
+
+
+def _evict_http_sessions_locked() -> list["_SessionState"]:
+    evicted: list[_SessionState] = []
+    while True:
+        http_ids = [sid for sid in _session_lru if sid != _STDIO_SESSION_ID]
+        if len(http_ids) < _MAX_HTTP_SESSIONS:
+            break
+        victim = http_ids[0]
+        _session_lru.remove(victim)
+        state_obj = _sessions.pop(victim, None)
+        if state_obj is not None:
+            evicted.append(state_obj)
+    return evicted
+
+
+def get_session_state(session_id: str | None = None) -> _SessionState:
+    """Return the state bucket for ``session_id`` (current session by default)."""
+    sid = session_id or current_session_id()
+    with _sessions_lock:
+        existing = _sessions.get(sid)
+        if existing is not None:
+            _touch_session_locked(sid)
+            return existing
+        evicted = _evict_http_sessions_locked() if sid != _STDIO_SESSION_ID else []
+        created = _SessionState()
+        _sessions[sid] = created
+        _touch_session_locked(sid)
+    for stale in evicted:
+        stale.cleanup()
+    return created
+
+
+def drop_session(session_id: str) -> None:
+    """Forget an HTTP session and clean up any evidence it staged."""
+    if not session_id or session_id == _STDIO_SESSION_ID:
+        return
+    with _sessions_lock:
+        state_obj = _sessions.pop(session_id, None)
+        if session_id in _session_lru:
+            _session_lru.remove(session_id)
+    if state_obj is not None:
+        state_obj.cleanup()
+
+
+def reset_all_sessions() -> None:
+    """Drop every session bucket. Used by tests to isolate cases."""
+    with _sessions_lock:
+        items = list(_sessions.values())
+        _sessions.clear()
+        _session_lru.clear()
+    for state_obj in items:
+        state_obj.cleanup()
+    _session_id_var.set(_STDIO_SESSION_ID)
+
+
+class _SessionStateProxy:
+    """Attribute proxy so existing ``state.field`` access is per MCP session."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(get_session_state(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(get_session_state(), name, value)
+
+
+state = _SessionStateProxy()
+
+
+def _mcp_session_id_from_ctx(ctx: Any) -> str:
+    """Resolve the MCP session identity for an inbound request context."""
+    request = getattr(ctx, "request", None)
+    if request is not None:
+        headers = getattr(request, "headers", None)
+        if headers is not None:
+            sid = headers.get("mcp-session-id")
+            if sid:
+                return sid
+        session = getattr(ctx, "session", None)
+        connection = getattr(session, "_connection", None)
+        conn_sid = getattr(connection, "session_id", None)
+        if conn_sid:
+            return str(conn_sid)
+        if connection is not None:
+            return f"http-conn:{id(connection)}"
+        return f"http-req:{id(request)}"
+    return _STDIO_SESSION_ID
+
+
+class _SessionBindingMiddleware:
+    """Bind tool handlers to the MCP session that issued the request."""
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        token = bind_session_id(_mcp_session_id_from_ctx(ctx))
+        try:
+            get_session_state()
+            return await call_next(ctx)
+        finally:
+            reset_session_id(token)
+
+
+mcp.middleware.append(_SessionBindingMiddleware())
 
 
 # ---------------------------------------------------------------------------
@@ -908,23 +1064,271 @@ def _run_stdio() -> None:
     mcp.run()
 
 
+def require_http_bind_auth(host: str) -> None:
+    """Refuse a non-loopback HTTP bind unless CHAINSAWMCP_API_TOKEN is set."""
+    if is_loopback_bind_host(host):
+        return
+    if get_http_api_token():
+        return
+    raise RuntimeError(
+        "Refusing to bind streamable-http to non-loopback host "
+        f"{host!r} without CHAINSAWMCP_API_TOKEN. "
+        "Set CHAINSAWMCP_API_TOKEN, or bind to 127.0.0.1, ::1, or localhost."
+    )
+
+
+def _split_host_header(host_header: str) -> tuple[str, str | None]:
+    """Split a Host header into hostname and optional port."""
+    value = (host_header or "").strip()
+    if not value:
+        return "", None
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return value.lower(), None
+        hostname = value[1:end].lower()
+        rest = value[end + 1 :]
+        port = rest[1:] if rest.startswith(":") else None
+        return hostname, port
+    if value.count(":") == 1:
+        hostname, port = value.rsplit(":", 1)
+        if port.isdigit():
+            return hostname.lower(), port
+    return value.lower(), None
+
+
+def _origin_allowed(origin: str, allowed_origins: list[str]) -> bool:
+    wanted = origin.strip().lower()
+    return any(wanted == allowed.strip().lower() for allowed in allowed_origins)
+
+
+def allowed_http_hosts(bind_host: str, cors_origins: list[str]) -> set[str] | None:
+    """Hostnames accepted in the Host header.
+
+    Returns None when the bind is a wildcard address and Host cannot be
+    enumerated; Origin checks still apply.
+    """
+    normalized = normalize_bind_host(bind_host)
+    hosts: set[str] = set()
+    if is_loopback_bind_host(normalized):
+        hosts.update({"127.0.0.1", "localhost", "::1"})
+    elif normalized in {"0.0.0.0", "::"}:
+        return None
+    else:
+        hosts.add(normalized)
+        hosts.update({"127.0.0.1", "localhost", "::1"})
+    for origin in cors_origins:
+        hostname = urlparse(origin).hostname
+        if hostname:
+            hosts.add(hostname.lower())
+    return hosts
+
+
+def bearer_token_matches(authorization: str | None, expected: str) -> bool:
+    """Constant-time check of an Authorization: Bearer header."""
+    if not authorization or not expected:
+        return False
+    scheme, _, remainder = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    provided = remainder.strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(
+        hashlib.sha256(provided.encode("utf-8")).digest(),
+        hashlib.sha256(expected.encode("utf-8")).digest(),
+    )
+
+
+class HostOriginMiddleware:
+    """Reject DNS-rebinding Host headers and disallowed Origin values."""
+
+    def __init__(self, app: Any, bind_host: str, cors_origins: list[str]) -> None:
+        self.app = app
+        self.bind_host = bind_host
+        self.cors_origins = list(cors_origins)
+        self.allowed_hosts = allowed_http_hosts(bind_host, cors_origins)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        headers = Headers(scope=scope)
+        host_values = headers.getlist("host")
+        if len(host_values) != 1:
+            response = Response("Invalid Host header", status_code=421)
+            await response(scope, receive, send)
+            return
+        hostname, _port = _split_host_header(host_values[0])
+        if not hostname:
+            response = Response("Invalid Host header", status_code=421)
+            await response(scope, receive, send)
+            return
+        if self.allowed_hosts is not None and hostname not in self.allowed_hosts:
+            response = Response("Invalid Host header", status_code=421)
+            await response(scope, receive, send)
+            return
+
+        origin_values = headers.getlist("origin")
+        if len(origin_values) > 1:
+            response = Response("Invalid Origin header", status_code=403)
+            await response(scope, receive, send)
+            return
+        if origin_values:
+            origin = origin_values[0]
+            if not _origin_allowed(origin, self.cors_origins):
+                response = Response("Invalid Origin header", status_code=403)
+                await response(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
+class BearerAuthMiddleware:
+    """Require Authorization: Bearer when CHAINSAWMCP_API_TOKEN is configured."""
+
+    def __init__(self, app: Any, token: str | None, cors_origins: list[str]) -> None:
+        self.app = app
+        self.token = token
+        self.cors_origins = list(cors_origins)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or not self.token:
+            await self.app(scope, receive, send)
+            return
+
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        headers = Headers(scope=scope)
+        method = scope.get("method", "")
+        origin = headers.get("origin")
+        if (
+            method == "OPTIONS"
+            and origin
+            and _origin_allowed(origin, self.cors_origins)
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        if not bearer_token_matches(headers.get("authorization"), self.token):
+            response = Response(
+                "Unauthorized",
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+class SessionCleanupMiddleware:
+    """Drop per-session analysis state when the client DELETE-ends the MCP session."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope.get("method") != "DELETE":
+            await self.app(scope, receive, send)
+            return
+
+        from starlette.datastructures import Headers
+
+        headers = Headers(scope=scope)
+        session_id = headers.get("mcp-session-id")
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            if session_id:
+                drop_session(session_id)
+
+
+def build_http_app(host: str | None = None) -> Any:
+    """Build the streamable-http ASGI app with auth, CORS, and Host/Origin checks."""
+    from starlette.middleware.cors import CORSMiddleware
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    bind_host = host if host is not None else get_http_host()
+    cors_origins = get_http_cors_origins()
+    token = get_http_api_token()
+
+    allowed_hosts = allowed_http_hosts(bind_host, cors_origins)
+    if allowed_hosts is None:
+        # Wildcard bind (0.0.0.0 / ::): Host cannot be enumerated. Our
+        # middleware still requires a Host header; the SDK Host check is
+        # left off so legitimate clients can present the machine hostname.
+        transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[],
+            allowed_origins=list(cors_origins),
+            validate_host=False,
+        )
+    else:
+        transport_hosts: list[str] = []
+        for name in sorted(allowed_hosts):
+            transport_hosts.append(name)
+            transport_hosts.append(f"{name}:*")
+            if ":" in name:
+                transport_hosts.append(f"[{name}]")
+                transport_hosts.append(f"[{name}]:*")
+        transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=transport_hosts,
+            allowed_origins=list(cors_origins),
+        )
+
+    app: Any = mcp.streamable_http_app(
+        host=bind_host,
+        json_response=False,
+        transport_security=transport_security,
+    )
+    app = SessionCleanupMiddleware(app)
+    app = BearerAuthMiddleware(app, token, cors_origins)
+    app = CORSMiddleware(
+        app,
+        allow_origins=cors_origins,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "Last-Event-ID",
+        ],
+        expose_headers=["Mcp-Session-Id"],
+    )
+    app = HostOriginMiddleware(app, bind_host, cors_origins)
+    return app
+
+
 def _run_http() -> None:
     import uvicorn
-    from starlette.middleware.cors import CORSMiddleware
 
     host = get_http_host()
     port = get_http_port()
+    require_http_bind_auth(host)
 
-    starlette_app = mcp.streamable_http_app(host=host, json_response=False)
-    starlette_app = CORSMiddleware(
-        starlette_app,
-        allow_origins=["*"],
-        allow_methods=["GET", "POST", "DELETE"],
-        expose_headers=["Mcp-Session-Id"],
-    )
+    starlette_app = build_http_app(host)
+    token_configured = get_http_api_token() is not None
+    cors_origins = get_http_cors_origins()
 
     print(f"ChainsawMCP listening on http://{host}:{port}/mcp")
     print("Add this URL to OpenWebUI: Admin → External Tools → Add Server (MCP Streamable HTTP)")
+    if token_configured:
+        print("HTTP bearer authentication is enabled (CHAINSAWMCP_API_TOKEN).")
+    elif is_loopback_bind_host(host):
+        print("HTTP bearer authentication is disabled; bound to loopback only.")
+    if cors_origins:
+        print(f"CORS allowlist: {len(cors_origins)} origin(s) from CHAINSAWMCP_CORS_ORIGINS.")
+    else:
+        print("CORS allowlist is empty; cross-origin browser access is denied.")
     if is_windows():
         print("  To change host/port (PowerShell): $env:CHAINSAWMCP_HOST='0.0.0.0'; $env:CHAINSAWMCP_PORT='8000'")
     else:
